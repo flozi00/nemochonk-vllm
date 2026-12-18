@@ -199,6 +199,30 @@ def patch_breakable_cudagraphs() -> None:
         CompilationConfig._attention_ops.append(op)
 
 
+_ORIG_HF_CONFIG_OVERRIDE: Any = None
+
+
+def _nemochonk_hf_config_override(
+    hf_config: Any, transformers_mtp_overrides: dict[str, Any] | None = None
+) -> Any:
+    """Module-level wrapper so the draft ``hf_overrides`` partial is picklable.
+
+    vLLM stores ``functools.partial(SpeculativeConfig.hf_config_override, ...)``
+    in ``draft_model_config.hf_overrides`` and pickles it when spawning the
+    engine process. A closure defined inside ``patch_speculative`` cannot be
+    pickled; a module-level function can.
+    """
+    if transformers_mtp_overrides is None:
+        text_config = getattr(hf_config, "text_config", hf_config)
+        if getattr(text_config, "model_type", None) == "mistral_large5" and getattr(
+            text_config, "mtp_config", None
+        ):
+            from nemochonk_vllm.mistral_config import get_mistral_large_5_mtp_config
+
+            return get_mistral_large_5_mtp_config(text_config)
+    return _ORIG_HF_CONFIG_OVERRIDE(hf_config, transformers_mtp_overrides)
+
+
 def patch_speculative() -> None:
     from typing import Literal, get_args
 
@@ -211,23 +235,13 @@ def patch_speculative() -> None:
         (*get_args(old_spec), "mistral_large5_mtp")
     ]
 
+    global _ORIG_HF_CONFIG_OVERRIDE
     orig_override = spec_mod.SpeculativeConfig.hf_config_override
     _anchor(orig_override, 'if getattr(text_config, "model_type", None) == "mistral_large_4"')
-
-    def hf_config_override(
-        hf_config: Any, transformers_mtp_overrides: dict[str, Any] | None = None
-    ) -> Any:
-        if transformers_mtp_overrides is None:
-            text_config = getattr(hf_config, "text_config", hf_config)
-            if getattr(text_config, "model_type", None) == "mistral_large5" and getattr(
-                text_config, "mtp_config", None
-            ):
-                from nemochonk_vllm.mistral_config import get_mistral_large_5_mtp_config
-
-                return get_mistral_large_5_mtp_config(text_config)
-        return orig_override(hf_config, transformers_mtp_overrides)
-
-    spec_mod.SpeculativeConfig.hf_config_override = staticmethod(hf_config_override)
+    _ORIG_HF_CONFIG_OVERRIDE = orig_override
+    spec_mod.SpeculativeConfig.hf_config_override = staticmethod(
+        _nemochonk_hf_config_override
+    )
 
 
 def patch_moe_activation() -> None:

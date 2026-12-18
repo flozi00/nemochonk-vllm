@@ -94,6 +94,9 @@ from nemochonk_vllm.model.sp_residual import (
 from nemochonk_vllm.model.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from nemochonk_vllm.model.sparse_mqa_hisparse import (
+    build_hisparse_index_group_builder,
+)
 from nemochonk_vllm.model.wide_residual import (
     WideRead,
     WideReadResult,
@@ -104,6 +107,7 @@ from nemochonk_vllm.model.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
@@ -274,6 +278,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         spec: MistralLarge5LayerSpec,
         layer_idx: int,
         topk_indices_buffer: torch.Tensor | None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None,
         fuse_wide_ar: bool,
         prefix: str,
     ) -> None:
@@ -330,6 +335,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 has_indexer=spec.has_indexer,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.fuse_wide_ar,
+                index_group_builder=index_group_builder,
             )
 
         # Populated by MistralLarge5Model to fuse this block's final write with
@@ -553,6 +559,7 @@ class MistralLarge5Model(nn.Module):
             self.embed_tokens = PPMissingLayer()
 
         self.topk_indices_buffer: torch.Tensor | None = None
+        index_group_builder = None
         if any(spec.use_sparse for spec in self.layer_specs):
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             self.topk_indices_buffer = torch.empty(
@@ -560,6 +567,9 @@ class MistralLarge5Model(nn.Module):
                 config.index_topk,
                 dtype=torch.int32,
                 device=current_platform.device_type,
+            )
+            index_group_builder = build_hisparse_index_group_builder(
+                vllm_config, self.topk_indices_buffer
             )
 
         parallel_config = vllm_config.parallel_config
@@ -583,6 +593,7 @@ class MistralLarge5Model(nn.Module):
                 spec=self.layer_specs[int(prefix.rsplit(".", 1)[-1])],
                 layer_idx=int(prefix.rsplit(".", 1)[-1]),
                 topk_indices_buffer=self.topk_indices_buffer,
+                index_group_builder=index_group_builder,
                 fuse_wide_ar=fuse_wide_ar,
                 prefix=prefix,
             ),

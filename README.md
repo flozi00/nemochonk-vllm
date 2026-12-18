@@ -43,6 +43,12 @@ vLLM image built from that commit or a later nightly whose anchors still
 match (for example `vllm/vllm-openai:nightly-bbeefbde4d0914d96e92674cce4458e0bcce4b22`).
 The plugin fails closed rather than silently falling back.
 
+HiSparse support requires a vLLM build that includes `vllm/v1/hisparse/`
+(the `bbeefbde` nightly or later). On that nightly the plugin patches the
+pre-#75372 `vllm/v1/hisparse/binding.py`, `vllm/v1/hisparse/layout.py`, and
+`vllm/v1/worker/gpu/spec_decode/speculator_config.py` anchors to the #75372
+versions; if those anchors are already patched, the plugin leaves them alone.
+
 ## Install / fetch
 
 ```sh
@@ -121,7 +127,52 @@ needs a separate mapping if required.
   `NEMOCHONK_DISABLE_FLASHINFER_AUTOTUNE=1` to turn it off for a faster
   startup or if a FlashInfer kernel misbehaves on SM12x.
 
+## HiSparse (host-offloaded sparse MQA KV)
+
+HiSparse keeps the sparse MQA `[K | V]` rows in a pinned host-memory pool and
+only a small hot buffer plus device pages on the GPU. Decodes resolve their
+top-k to device, hot, or host rows; prefills stage host rows into a device
+copy. For NemoChonk Nano at TP1 and 1M context this lowers GPU KV per request
+from ~5.21 GiB to ~1.19 GiB, with the rest held in host RAM.
+
+Enable it with the host-memory budget in GiB:
+
+```sh
+vllm serve mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  ... \
+  --attention-config.hisparse_config.auto_total_host_mem_gib 64
+```
+
+The equivalent JSON form is
+`--attention-config '{"hisparse_config": {"auto_total_host_mem_gib": 64}}'`.
+Setting `auto_total_host_mem_gib` makes vLLM add `HiSparseConnector` and,
+when prefix caching is enabled, an `OffloadingConnector` for the indexer
+cache; the budget is split between the host KV pool and the indexer offload
+tier so both hold the same number of tokens. Optional knobs:
+`--attention-config.hisparse_config.device_buffer_size <rows>` (defaults to
+`(max_decode_query_len + 1) * index_topk`) and
+`--attention-config.hisparse_config.eager_host_mirror false`.
+
+Requirements and caveats:
+
+- HiSparse is Model Runner V2-only and requires the hybrid KV cache manager,
+  `--scheduler-reserve-full-isl` (on by default), no pipeline parallelism, no
+  decode context parallelism, and `cudagraph_mode` other than `FULL` (the
+  default `FULL_AND_PIECEWISE` is fine).
+- **Host-memory budget must fit the pod's memory limit.** The pinned host pool
+  is allocated at startup and vLLM rejects a pool larger than 95% of available
+  RAM. Leave headroom for the model process, page cache, and co-tenants; the
+  effective host KV capacity is smaller than the raw GiB value when the
+  indexer offload tier shares the budget.
+- The vLLM image must include the compiled HiSparse `_C_cache_ops` CUDA
+  kernels (`csrc/hisparse_kernels.cu`). On SM12x the sparse MQA attention
+  kernels are the plugin's Triton kernels.
+- MTP + HiSparse is wired through the draft model's own index group and the
+  speculator-config max-model-len patch. Treat it as experimental until
+  validated on the target GPU.
+
 ## Attribution
 
 The model implementation and config adaptation are derived from
-vllm-project/vllm PR #75326 (Apache-2.0). See `LICENSE`.
+vllm-project/vllm PR #75326 (Apache-2.0). HiSparse support is derived from
+vllm-project/vllm PR #75369 (Apache-2.0). See `LICENSE`.

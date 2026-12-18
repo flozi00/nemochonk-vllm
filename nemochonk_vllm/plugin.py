@@ -6,11 +6,15 @@ import os
 
 from nemochonk_vllm.patches import VALIDATED_VLLM_BASE, patch_all
 
+_REGISTERED = False
+
 
 def register() -> None:
-    if os.getenv("NEMOCHONK_VLLM_DISABLE") == "1":
+    global _REGISTERED
+    if _REGISTERED or os.getenv("NEMOCHONK_VLLM_DISABLE") == "1":
         return
     patch_all()
+    _REGISTERED = True
     print(
         "NEMOCHONK_VLLM REGISTERED MistralLarge5ForCausalLM/"
         "MistralLarge5ForConditionalGeneration/MistralLarge5MTP "

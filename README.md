@@ -21,7 +21,11 @@ image or mount it on `PYTHONPATH`.
   model/config/quantization registration, clamped squared-ReLU MoE activation,
   speculative MTP config, breakable CUDA graphs, Pixtral/mistral-common
   compatibility, and SM12x guards.
+- `nemochonk_vllm/activation.py` — fused Triton kernel for the MoE
+  `clamped_relu2_no_mul` activation (the upstream PR uses eager PyTorch).
 - `nemochonk_vllm/plugin.py` — `vllm.general_plugins` entry point.
+- `nemochonk_vllm-0.1.0.dist-info/` — entry-point metadata so a plain
+  `PYTHONPATH=/plugins` bundle is discovered by vLLM without `pip install`.
 
 No compiled extension is built or required. The plugin uses the Python,
 Triton, and FlashInfer kernels already present in the vLLM image.
@@ -35,8 +39,9 @@ The patches are anchored to the base commit of PR #75326:
 ```
 
 Every patch checks the source anchor it replaces and raises on drift. Use a
-vLLM image built from that commit (or a nightly close enough that the anchors
-match). The plugin fails closed rather than silently falling back.
+vLLM image built from that commit or a later nightly whose anchors still
+match (for example `vllm/vllm-openai:nightly-bbeefbde4d0914d96e92674cce4458e0bcce4b22`).
+The plugin fails closed rather than silently falling back.
 
 ## Install / fetch
 
@@ -112,6 +117,9 @@ needs a separate mapping if required.
 - **MTP**: `MistralLarge5MTP` is registered and the speculative config hook is
   patched. Treat MTP on SM12x as experimental until validated on the target
   card.
+- **FlashInfer autotune**: vLLM's default is kept. Set
+  `NEMOCHONK_DISABLE_FLASHINFER_AUTOTUNE=1` to turn it off for a faster
+  startup or if a FlashInfer kernel misbehaves on SM12x.
 
 ## Attribution
 

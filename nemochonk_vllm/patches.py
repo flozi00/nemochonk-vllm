@@ -8,6 +8,7 @@ anchor it replaces and raises on drift instead of silently falling back.
 from __future__ import annotations
 
 import inspect
+import os
 import sys
 import types
 from typing import Any
@@ -52,7 +53,7 @@ def _ensure_mistral_common_compat() -> None:
     installs a tiny alias module before vLLM imports the processor.
     """
     try:
-        import mistral_common.tokens.tokenizers.multimodal  # noqa: F401
+        from mistral_common.tokens.tokenizers.multimodal import ImageEncoder  # noqa: F401
         return
     except Exception:
         pass
@@ -131,7 +132,10 @@ def patch_model_config() -> None:
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
 
             kernel_config = getattr(vllm_config, "kernel_config", None)
-            if kernel_config is not None:
+            if (
+                kernel_config is not None
+                and os.getenv("NEMOCHONK_DISABLE_FLASHINFER_AUTOTUNE") == "1"
+            ):
                 try:
                     from vllm.config import utils as config_utils
 
@@ -276,9 +280,9 @@ def patch_moe_activation() -> None:
             act_mod._validate_moe_activation_shapes(
                 activation, output, input, expected_dim=2
             )
-            clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype)
-            output.copy_(torch.nn.functional.relu(clamped).square())
-            return output
+            from nemochonk_vllm.activation import clamped_relu2_no_mul
+
+            return clamped_relu2_no_mul(output, input, limit)
         return orig_apply(
             activation,
             output,

@@ -966,6 +966,10 @@ class MistralLarge5ForConditionalGeneration(
     }
     is_non_gated_moe: ClassVar[bool] = True
     lora_skip_prefixes: ClassVar[list[str]] = ["mtp."]
+    # The language-model packed mapping below owns the qkv_proj key; the
+    # vision tower uses different child names (q_proj/k_proj/v_proj), so
+    # tower/connector LoRA is not wired through this mapping.
+    supports_tower_connector_lora: ClassVar[bool] = False
 
     _trainer_vision_mapper = WeightsMapper(
         orig_to_new_regex={

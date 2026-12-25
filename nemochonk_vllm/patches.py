@@ -1131,14 +1131,18 @@ def _drop_local_safetensors_page_cache(model_path: str | None) -> int:
 
 
 def _patch_hisparse_host_pin() -> None:
-    """Keep HiSparse shared host pool in a single VMA and evict weight page cache.
+    """Serialize HiSparse cudaHostRegister across TP ranks and evict weight page cache.
 
-    On tight-memory cgroups (e.g. 70 GiB pod after 59 GiB weight staging) with
-    driver 620+, SharedOffloadRegion's multi-segment MAP_FIXED mapping plus
-    99.8% cgroup page-cache occupancy causes cudaHostRegister to fail with
-    cudaErrorInvalidValue (code=1) on TP1. Using a single segment (one VMA)
-    and evicting already-loaded safetensors from page cache before pinning
-    fixes it without dropping HiSparse or adding any silent fallback.
+    Two root causes hit TP>=2 HiSparse pods on tight cgroups (e.g. 70 GiB pod
+    after 59 GiB weight staging) on driver 620+:
+    1. Loaded safetensors stay in the pod cgroup page cache (99.8% full) when
+       HiSparse allocates /dev/shm; evicting them with POSIX_FADV_DONTNEED
+       restores ~58 GiB of cgroup headroom.
+    2. After SharedOffloadRegion's populate barrier, TP0 and TP1 enter
+       cudaHostRegister on the exact same /dev/shm pages simultaneously,
+       racing inside nvidia.ko and intermittently returning EINVAL (code=1).
+       Serializing pin_tensor per TP rank via tp_group.barrier() removes the
+       race completely without dropping HiSparse or adding any silent fallback.
     """
     import vllm.v1.hisparse.runtime as rt_mod
 
@@ -1148,21 +1152,44 @@ def _patch_hisparse_host_pin() -> None:
     _anchor(old_alloc, "num_segments=REGION_SEGMENTS")
     _anchor(old_alloc, "pin_tensor(tensor)")
 
-    rt_mod.REGION_SEGMENTS = 1
+    orig_pin = rt_mod.pin_tensor
 
     def allocate_hisparse_host_pools(
         vllm_config: Any,
         *args: Any,
         **kwargs: Any,
     ) -> Any:
+        from vllm.distributed import get_tp_group
+
         model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
         evicted = _drop_local_safetensors_page_cache(model_path)
+        tp_group = get_tp_group()
         if evicted:
             rt_mod.logger.info(
-                "[nemochonk] Evicted page cache for %d safetensors shard(s) before HiSparse host pin (REGION_SEGMENTS=1).",
+                "[nemochonk] Evicted page cache for %d safetensors shard(s) before HiSparse host pin (tp=%d serialized).",
                 evicted,
+                tp_group.world_size,
             )
-        return old_alloc(vllm_config, *args, **kwargs)
+        if tp_group.world_size <= 1:
+            return old_alloc(vllm_config, *args, **kwargs)
+
+        def _serialized_pin_tensor(tensor: Any) -> None:
+            err: BaseException | None = None
+            for r in range(tp_group.world_size):
+                if tp_group.rank_in_group == r:
+                    try:
+                        orig_pin(tensor)
+                    except BaseException as exc:
+                        err = exc
+                tp_group.barrier()
+            if err is not None:
+                raise err
+
+        rt_mod.pin_tensor = _serialized_pin_tensor
+        try:
+            return old_alloc(vllm_config, *args, **kwargs)
+        finally:
+            rt_mod.pin_tensor = orig_pin
 
     allocate_hisparse_host_pools._nemochonk_host_pin_patched = True  # type: ignore[attr-defined]
     rt_mod.allocate_hisparse_host_pools = allocate_hisparse_host_pools

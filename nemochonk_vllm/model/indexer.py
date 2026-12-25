@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DSA lightning indexer and self-addressed FP8 key cache for Mistral Large 5."""
 
+from dataclasses import replace
 import math
 from typing import Any
 
@@ -25,6 +26,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_mi
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
+    KimiK3IndexerMetadataBuilder,
     SelfAddressedMLASpec,
 )
 from nemochonk_vllm.layer_pattern import get_ml5_layer_specs
@@ -38,8 +40,12 @@ from vllm.utils.torch_utils import (
     _resolve_layer_name,
     direct_register_custom_op,
 )
-from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerBackend,
+    DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerMetadataBuilder,
+)
 from vllm.v1.attention.ops.common import pack_ue8m0_x4
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -519,6 +525,202 @@ def packed_hybrid_block_size(
     return max(block_size, user_block_size)
 
 
+_PAD_SLOT_ID = -1
+
+
+@triton.jit(do_not_specialize=["num_tokens", "block_table_stride", "block_table_cols"])
+def _ml5_indexer_slot_mapping_kernel(
+    out_slot_mapping_ptr: tl.tensor,
+    query_start_loc_ptr: tl.tensor,
+    seq_lens_ptr: tl.tensor,
+    block_table_ptr: tl.tensor,
+    block_table_stride: tl.tensor,
+    block_table_cols: tl.tensor,
+    num_tokens: tl.tensor,
+    block_size: tl.tensor,
+    dcp_world_size: tl.tensor,
+    dcp_rank: tl.tensor,
+    cp_interleave: tl.tensor,
+    HAS_DCP: tl.constexpr,
+    PAD_ID: tl.constexpr,
+    TRITON_BLOCK_SIZE: tl.constexpr,
+) -> None:
+    """Compute self-addressed indexer K-cache slots directly from the kernel block table.
+
+    Unlike `CompressedSlotMappingKernel`, this does not gate on
+    `common_attn_metadata.slot_mapping != PAD_ID`: under HiSparse the indexer
+    forms its own `KVCacheGroup` of `SelfAddressedMLASpec` layers whose
+    `uses_slot_mapping` is False, so `BlockTables` fills its `slot_mapping`
+    with `-1`. Guarding on `pos >= 0`, `block_id < block_table_cols`,
+    `first_block_num > 0`, and `block_num > 0` safely skips CUDA-graph padding
+    and null-block dummy requests while writing every real token slot.
+    """
+    batch_idx = tl.program_id(0).to(tl.int64)
+    query_start = tl.load(query_start_loc_ptr + batch_idx).to(tl.int64)
+    query_end = tl.load(query_start_loc_ptr + batch_idx + 1).to(tl.int64)
+    query_len = query_end - query_start
+    if query_len <= 0:
+        return
+
+    seq_len = tl.load(seq_lens_ptr + batch_idx).to(tl.int64)
+    if seq_len <= 0:
+        return
+
+    bt_row = block_table_ptr + batch_idx * block_table_stride
+    # Manager block 0 is permanently reserved as the null block in vLLM V1, so
+    # its first mapped kernel page is 0 while every real request's first block
+    # maps to kernel page >= 1.
+    first_block_num = tl.load(bt_row, mask=block_table_cols > 0, other=0).to(tl.int64)
+    if first_block_num <= 0:
+        return
+
+    start_pos = seq_len - query_len
+    bs = block_size.to(tl.int64)
+
+    for i in range(0, query_len, TRITON_BLOCK_SIZE):
+        offset = i + tl.arange(0, TRITON_BLOCK_SIZE).to(tl.int64)
+        out_idx = query_start + offset
+        in_query = (offset < query_len) & (out_idx < num_tokens)
+        pos = start_pos + offset
+        is_valid = in_query & (pos >= 0)
+
+        if HAS_DCP:
+            is_local = ((pos // cp_interleave) % dcp_world_size) == dcp_rank
+            is_valid = is_valid & is_local
+            local_pos = (
+                pos // (cp_interleave * dcp_world_size) * cp_interleave
+                + (pos % cp_interleave)
+            )
+        else:
+            local_pos = pos
+
+        block_ids = tl.where(is_valid, local_pos // bs, 0)
+        in_bt = is_valid & (block_ids >= 0) & (block_ids < block_table_cols)
+        block_nums = tl.load(bt_row + block_ids, mask=in_bt, other=0).to(tl.int64)
+        is_valid = in_bt & (block_nums > 0)
+        slot_ids = tl.where(is_valid, block_nums * bs + (local_pos % bs), PAD_ID)
+        tl.store(out_slot_mapping_ptr + out_idx, slot_ids, mask=in_query)
+
+
+def compute_ml5_indexer_slot_mapping(
+    *,
+    num_tokens: int,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    out: torch.Tensor,
+    dcp_world_size: int = 1,
+    dcp_rank: int = 0,
+    cp_interleave: int = 1,
+) -> torch.Tensor:
+    """Fill `out` with `-1` and write kernel-block slots for `num_tokens`."""
+    out.fill_(_PAD_SLOT_ID)
+    slot_mapping = out[:num_tokens]
+    num_reqs = int(seq_lens.shape[0])
+    if num_tokens == 0 or num_reqs == 0:
+        return slot_mapping
+    assert block_table.ndim == 2 and block_table.stride(1) == 1, (
+        f"Expected row-contiguous 2D block_table, got shape={tuple(block_table.shape)} "
+        f"strides={block_table.stride()}"
+    )
+    _ml5_indexer_slot_mapping_kernel[(num_reqs,)](
+        slot_mapping,
+        query_start_loc,
+        seq_lens,
+        block_table,
+        block_table.stride(0),
+        block_table.shape[1],
+        num_tokens,
+        int(block_size),
+        int(dcp_world_size),
+        int(dcp_rank),
+        int(cp_interleave),
+        HAS_DCP=dcp_world_size > 1,
+        PAD_ID=_PAD_SLOT_ID,
+        TRITON_BLOCK_SIZE=1024,
+        num_warps=4,
+    )
+    return slot_mapping
+
+
+class MistralIndexerMetadataBuilder(KimiK3IndexerMetadataBuilder):
+    """Self-addressed indexer metadata builder safe under HiSparse and MTP drafts.
+
+    1. Computes `slot_mapping` directly from `(query_start_loc, seq_lens,
+       block_table_tensor)` without gating on `common_attn_metadata.slot_mapping`
+       (which `BlockTables` fills with `-1` when HiSparse puts `SelfAddressedMLASpec`
+       layers into their own `KVCacheGroup`).
+    2. Recomputes `metadata.slot_mapping` in `update_draft_decode_metadata()` so
+       MTP draft steps 2..k write each draft token's new slot instead of
+       overwriting step 1's slot.
+    """
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> DeepseekV32IndexerMetadata:
+        num_reqs = common_attn_metadata.num_reqs
+        slot_mapping = compute_ml5_indexer_slot_mapping(
+            num_tokens=common_attn_metadata.num_actual_tokens,
+            query_start_loc=common_attn_metadata.query_start_loc,
+            seq_lens=common_attn_metadata.seq_lens[:num_reqs],
+            block_table=common_attn_metadata.block_table_tensor[:num_reqs],
+            block_size=self.kv_cache_spec.block_size,
+            out=self.slot_mapping_buffer,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
+        metadata = DeepseekV32IndexerMetadataBuilder.build(
+            self,
+            common_prefix_len,
+            replace(common_attn_metadata, slot_mapping=slot_mapping),
+            fast_build,
+        )
+        if self.indexer_uses_fp4 and current_platform.is_rocm() and metadata.prefill:
+            from vllm.models.kimi_k3.amd.ops.fp4_indexer_prefill import (
+                prepare_prefill_metadata,
+            )
+
+            metadata.prefill = prepare_prefill_metadata(
+                metadata.prefill,
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.cp_kv_cache_interleave_size,
+            )
+        return metadata
+
+    def update_draft_decode_metadata(
+        self,
+        metadata: DeepseekV32IndexerMetadata,
+    ) -> None:
+        super().update_draft_decode_metadata(metadata)
+        decode = metadata.decode
+        if decode is None or metadata.num_decode_tokens == 0:
+            return
+        num_reqs = metadata.num_decode_tokens
+        compute_ml5_indexer_slot_mapping(
+            num_tokens=num_reqs,
+            query_start_loc=self.arange_buffer[: num_reqs + 1],
+            seq_lens=metadata.seq_lens[:num_reqs],
+            block_table=decode.block_table[:num_reqs],
+            block_size=self.kv_cache_spec.block_size,
+            out=metadata.slot_mapping,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_interleave=self.cp_kv_cache_interleave_size,
+        )
+
+
+class MistralIndexerBackend(KimiK3IndexerBackend):
+    @staticmethod
+    def get_builder_cls() -> type[MistralIndexerMetadataBuilder]:
+        return MistralIndexerMetadataBuilder
+
+
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Self-addressed FP8/BF16 key cache of the ML5 DSA indexer."""
 
@@ -563,7 +765,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.self_addressed:
-            return KimiK3IndexerBackend
+            return MistralIndexerBackend
         return DeepseekV32IndexerBackend
 
 

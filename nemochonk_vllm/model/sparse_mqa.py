@@ -323,7 +323,17 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     ) -> None:
         if isinstance(layer, HiSparseMQAAttention):
             cache = layer.hisparse_cache
-            if cache.forward.dummy_batch:
+            # vLLM v0.36.0 stores `dummy_batch` directly on HiSparseCacheHandle,
+            # while later DBO nightlies moved it onto `cache.forward`.
+            if hasattr(cache, "forward"):
+                dummy_batch = cache.forward.dummy_batch
+            elif hasattr(cache, "dummy_batch"):
+                dummy_batch = cache.dummy_batch
+            else:
+                raise AttributeError(
+                    "HiSparseCacheHandle has neither 'forward' nor 'dummy_batch'"
+                )
+            if dummy_batch:
                 return
             device_cache, slot_mapping, num_rows = cache.write_target(
                 key.shape[0], slot_mapping.numel()

@@ -1106,6 +1106,13 @@ def patch_hisparse() -> None:
     _patch_hisparse_speculator_config()
 
 
+def patch_fused_moe_lora_int64() -> None:
+    """Prevent int32 offset overflow in vLLM's fused MoE LoRA kernels under DP+EP."""
+    from nemochonk_vllm.patches_moe_lora import install_fused_moe_lora_int64_patch
+
+    install_fused_moe_lora_int64_patch(_anchor)
+
+
 def patch_all() -> None:
     _ensure_mistral_common_compat()
     patch_mistral_config()
@@ -1117,3 +1124,4 @@ def patch_all() -> None:
     patch_moe_activation()
     patch_pixtral_compat()
     patch_hisparse()
+    patch_fused_moe_lora_int64()

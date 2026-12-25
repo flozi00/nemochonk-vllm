@@ -1099,11 +1099,84 @@ def _patch_hisparse_speculator_config() -> None:
     spec_mod.DraftModelSpeculatorConfig.configure = classmethod(configure)
 
 
+def _drop_local_safetensors_page_cache(model_path: str | None) -> int:
+    """Advise the kernel to evict loaded safetensors page cache from this cgroup.
+
+    Staged weights (e.g. 59 GiB) stay in the pod's cgroup page cache after
+    loading; evicting them before HiSparse allocates & pins /dev/shm prevents
+    cudaHostRegister EINVAL under tight cgroup memory limits.
+    """
+    if not model_path or not os.path.isdir(model_path):
+        return 0
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return 0
+    evicted = 0
+    for root, _, files in os.walk(model_path):
+        for fn in files:
+            if not fn.endswith(".safetensors"):
+                continue
+            full = os.path.join(root, fn)
+            try:
+                fd = os.open(full, os.O_RDONLY)
+                try:
+                    fadvise(fd, 0, 0, dontneed)
+                    evicted += 1
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+    return evicted
+
+
+def _patch_hisparse_host_pin() -> None:
+    """Keep HiSparse shared host pool in a single VMA and evict weight page cache.
+
+    On tight-memory cgroups (e.g. 70 GiB pod after 59 GiB weight staging) with
+    driver 620+, SharedOffloadRegion's multi-segment MAP_FIXED mapping plus
+    99.8% cgroup page-cache occupancy causes cudaHostRegister to fail with
+    cudaErrorInvalidValue (code=1) on TP1. Using a single segment (one VMA)
+    and evicting already-loaded safetensors from page cache before pinning
+    fixes it without dropping HiSparse or adding any silent fallback.
+    """
+    import vllm.v1.hisparse.runtime as rt_mod
+
+    old_alloc = rt_mod.allocate_hisparse_host_pools
+    if getattr(old_alloc, "_nemochonk_host_pin_patched", False):
+        return
+    _anchor(old_alloc, "num_segments=REGION_SEGMENTS")
+    _anchor(old_alloc, "pin_tensor(tensor)")
+
+    rt_mod.REGION_SEGMENTS = 1
+
+    def allocate_hisparse_host_pools(
+        vllm_config: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
+        evicted = _drop_local_safetensors_page_cache(model_path)
+        if evicted:
+            rt_mod.logger.info(
+                "[nemochonk] Evicted page cache for %d safetensors shard(s) before HiSparse host pin (REGION_SEGMENTS=1).",
+                evicted,
+            )
+        return old_alloc(vllm_config, *args, **kwargs)
+
+    allocate_hisparse_host_pools._nemochonk_host_pin_patched = True  # type: ignore[attr-defined]
+    rt_mod.allocate_hisparse_host_pools = allocate_hisparse_host_pools
+    _patch_attr_everywhere(
+        "allocate_hisparse_host_pools", old_alloc, allocate_hisparse_host_pools
+    )
+
+
 def patch_hisparse() -> None:
     """Patch the pre-#75372 HiSparse core for NemoChonk sparse MQA."""
     _patch_hisparse_binding()
     _patch_hisparse_layout()
     _patch_hisparse_speculator_config()
+    _patch_hisparse_host_pin()
 
 
 def patch_fused_moe_lora_int64() -> None:
